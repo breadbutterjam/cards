@@ -41,6 +41,11 @@
     return -e.raw;
   }
 
+  // Roster photos come from Firestore: only accept plain small image data-URLs.
+  function safePhoto(p) {
+    return (typeof p === 'string' && p.length < 200000 && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(p)) ? p : null;
+  }
+
   function esc(str) {
     return String(str).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
   }
@@ -62,7 +67,7 @@
         const s = computeScore(gameRounds, g, i);
         if (s !== null) t += s;
       }
-      return { name: p.name, photo: p.photo, total: t };
+      return { name: p.name, photo: safePhoto(p.photo), total: t };
     });
     const ranked = [...totals].sort((a, b) => b.total - a.total);
 
@@ -87,7 +92,7 @@
     players.forEach((p, i) => {
       const tot = totals[i].total;
       const tcls = tot > 0 ? 'hs-pos' : tot < 0 ? 'hs-neg' : 'hs-zero';
-      const av = p.photo ? `<img src="${p.photo}">` : avatarSVG;
+      const av = safePhoto(p.photo) ? `<img src="${safePhoto(p.photo)}">` : avatarSVG;
       tableHtml += `<tr><td class="c-name"><span class="dt-av">${av}</span><span class="dt-nm">${esc(p.name)}</span></td>`;
       tableHtml += `<td class="c-total ${tcls}">${tot > 0 ? '+' : ''}${tot}</td>`;
       for (let g = 0; g < cols; g++) {

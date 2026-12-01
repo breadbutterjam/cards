@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Super 11 — Groups</title>
+<link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&family=Bebas+Neue&display=swap" rel="stylesheet">
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/12.12.1/firebase-app.js";
+  import { getFirestore, doc, getDoc, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/12.12.1/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyC4ZrFANSsFTVB2nTYdDMuwVjvfTvNpalI",
+    authDomain: "super11-93b14.firebaseapp.com",
+    projectId: "super11-93b14",
+    storageBucket: "super11-93b14.firebasestorage.app",
+    messagingSenderId: "589951512157",
+    appId: "1:589951512157:web:5d8f2892d14fffd84367b4"
+  };
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  const MAX_MEMBERS = 24;      // photos are ~10KB each, far below Firestore's 1MB document limit
+  const NAME_MAX = 12;         // same limit as the scorer's player name field
+  const MIN_PASS = 8;
+  const $ = id => document.getElementById(id);
+  const esc = str => String(str).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  function makeId(len = 8) {
+    const chars = 'abcdefghijkmnopqrstuvwxyz23456789';
+    let s = ''; for (let i = 0; i < len; i++) s += chars[Math.floor(Math.random() * chars.length)];
+    return s;
+  }
+  const AVATAR = '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>';
+
+  // ---- Group key: the passphrase never leaves the device; only this derived
+  // key is used as the Firestore document id (identical code in groups.html).
+  const GROUP_SALT = 'super11-groups-v1';
+  function normalizePassphrase(p) {
+    return String(p || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+  async function deriveGroupKey(passphrase) {
+    const enc = new TextEncoder();
+    const base = await crypto.subtle.importKey('raw', enc.encode(normalizePassphrase(passphrase)), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(GROUP_SALT), iterations: 150000 }, base, 256);
+    return Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Photos arrive from Firestore, so only accept plain small image data-URLs.
+  function safePhoto(p) {
+    return (typeof p === 'string' && p.length < 200000 && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(p)) ? p : null;
+  }
+
+  function sanitize(d) {
+    const members = (d && Array.isArray(d.members) ? d.members : [])
+      .filter(m => m && typeof m.name === 'string' && m.name.trim())
+      .map(m => ({ id: String(m.id || makeId()), name: m.name.trim().slice(0, NAME_MAX), photo: safePhoto(m.photo) }));
+    return { name: String((d && d.name) || 'Group').slice(0, 40), members };
+  }
+
+  // Center-crop to a square and shrink: keeps every photo ~10KB.
+  function squareThumbnail(source, sw, sh, size = 125, quality = 0.85) {
+    const side = Math.min(sw, sh);
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    canvas.getContext('2d').drawImage(source, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, size, size);
+    return canvas.toDataURL('image/jpeg', quality);
+  }
+
+  let curKey = null;
+  let group = null;            // { name, members: [{id, name, photo}] }
+  let editIdx = -1;            // -1 = adding a new member
+  let editPhoto = null;
+  let cameraStream = null;
+
+  function showView(which) {
+    $('viewLock').style.display = which === 'lock' ? '' : 'none';
+    $('viewManage').style.display = which === 'manage' ? '' : 'none';
+    window.scrollTo(0, 0);
+  }
+  function msg(id, text, type) { const el = $(id); el.textContent = text || ''; el.className = 'msg ' + (type || ''); }
+  function busy(id, on, label) { const b = $(id); b.disabled = on; b.textContent = label; }
+
+  // ---------- saving (every change is written straight away) ----------
+  let saveInflight = false, saveDirty = false, saveFailed = false;
+  function setStatus(text, cls) { const el = $('saveStatus'); el.textContent = text; el.className = 'status ' + (cls || ''); }
+  function payload() {
+    return { name: group.name, members: group.members.map(m => ({ id: m.id, name: m.name, photo: m.photo || null })), updatedAt: serverTimestamp() };
+  }
+  async function persist() {
+    saveDirty = true; saveFailed = false; setStatus('Saving…', '');
+    if (saveInflight) return;
+    saveInflight = true;
+    try {
+      while (saveDirty) { saveDirty = false; await setDoc(doc(db, 'groups', curKey), payload()); }
+      setStatus('All changes saved ✓', 'ok');
+    } catch (err) {
+      saveFailed = true; setStatus('Couldn’t save — tap here to retry', 'err');
+      console.warn(err);
+    } finally { saveInflight = false; }
+  }
+  $('saveStatus').addEventListener('click', () => { if (saveFailed) persist(); });
+  window.addEventListener('beforeunload', e => { if (saveInflight || saveFailed) { e.preventDefault(); e.returnValue = ''; } });
+
+  // ---------- lock screen ----------
+  async function unlock() {
+    const pass = $('passIn').value;
+    if (!pass.trim()) { msg('lockMsg', 'Enter the passphrase.', 'err'); return; }
+    busy('btnUnlock', true, 'Unlocking…'); msg('lockMsg', '');
+    try {
+      const key = await deriveGroupKey(pass);
+      const snap = await getDoc(doc(db, 'groups', key));
+      if (!snap.exists()) { msg('lockMsg', 'No group matches that passphrase.', 'err'); return; }
+      openGroup(key, sanitize(snap.data()));
+    } catch (err) {
+      console.warn(err); msg('lockMsg', 'Couldn’t reach the server. Check your connection and try again.', 'err');
+    } finally { busy('btnUnlock', false, 'Unlock'); }
+  }
+
+  async function createGroup() {
+    const name = $('newName').value.trim(), p1 = $('newPass').value, p2 = $('newPass2').value;
+    if (!name) { msg('createMsg', 'Give the group a name.', 'err'); return; }
+    if (normalizePassphrase(p1).length < MIN_PASS) { msg('createMsg', `Use a passphrase of at least ${MIN_PASS} characters.`, 'err'); return; }
+    if (normalizePassphrase(p1) !== normalizePassphrase(p2)) { msg('createMsg', 'The two passphrases don’t match.', 'err'); return; }
+    busy('btnCreate', true, 'Creating…'); msg('createMsg', '');
+    try {
+      const key = await deriveGroupKey(p1);
+      const ref = doc(db, 'groups', key);
+      if ((await getDoc(ref)).exists()) { msg('createMsg', 'That passphrase is already in use — choose another.', 'err'); return; }
+      await setDoc(ref, { name: name.slice(0, 40), members: [], updatedAt: serverTimestamp() });
+      $('newName').value = $('newPass').value = $('newPass2').value = '';
+      openGroup(key, { name: name.slice(0, 40), members: [] });
+    } catch (err) {
+      console.warn(err); msg('createMsg', 'Couldn’t create the group. Check your connection and try again.', 'err');
+    } finally { busy('btnCreate', false, 'Create group'); }
+  }
+
+  function openGroup(key, g) {
+    curKey = key; group = g;
+    $('passIn').value = ''; msg('lockMsg', '');
+    setStatus('', '');
+    renderManage(); showView('manage');
+  }
+
+  function lockAgain() {
+    curKey = null; group = null; editIdx = -1;
+    $('cpNew').value = $('cpNew2').value = ''; msg('cpMsg', '');
+    $('cpBox').open = false;
+    showView('lock');
+  }
+
+  // ---------- member list ----------
+  function renderManage() {
+    $('gName').value = group.name;
+    const n = group.members.length;
+    $('memberList').innerHTML = n ? group.members.map((m, i) => `
+      <div class="mrow">
+        <div class="mav">${m.photo ? `<img src="${m.photo}">` : AVATAR}</div>
+        <div class="mnm">${esc(m.name)}</div>
+        <div class="macts">
+          <button type="button" data-act="up" data-i="${i}" aria-label="Move up"${i === 0 ? ' disabled' : ''}>▲</button>
+          <button type="button" data-act="down" data-i="${i}" aria-label="Move down"${i === n - 1 ? ' disabled' : ''}>▼</button>
+          <button type="button" data-act="edit" data-i="${i}" aria-label="Edit">✎</button>
+          <button type="button" data-act="del" data-i="${i}" aria-label="Remove">🗑</button>
+        </div>
+      </div>`).join('') : '<div class="empty">No players yet — add your core group below.</div>';
+    $('countNote').textContent = `${n} / ${MAX_MEMBERS} players`;
+    $('btnAddMember').disabled = n >= MAX_MEMBERS;
+  }
+
+  $('memberList').addEventListener('click', e => {
+    const b = e.target.closest('button[data-act]'); if (!b || b.disabled) return;
+    const i = parseInt(b.dataset.i, 10), act = b.dataset.act, ms = group.members;
+    if (act === 'up' && i > 0) { [ms[i - 1], ms[i]] = [ms[i], ms[i - 1]]; renderManage(); persist(); }
+    else if (act === 'down' && i < ms.length - 1) { [ms[i + 1], ms[i]] = [ms[i], ms[i + 1]]; renderManage(); persist(); }
+    else if (act === 'edit') openMemberModal(i);
+    else if (act === 'del') {
+      if (confirm(`Remove ${ms[i].name} from the group?`)) { ms.splice(i, 1); renderManage(); persist(); }
+    }
+  });
+
+  $('gName').addEventListener('change', () => {
+    const v = $('gName').value.trim().slice(0, 40);
+    if (v) { group.name = v; persist(); } else $('gName').value = group.name;
+  });
+
+  // ---------- add / edit one player ----------
+  function openMemberModal(i) {
+    editIdx = i;
+    const m = i >= 0 ? group.members[i] : { name: '', photo: null };
+    editPhoto = m.photo || null;
+    $('mTitle').textContent = i >= 0 ? 'Edit player' : 'Add player';
+    $('mName').value = m.name;
+    msg('mMsg', '');
+    renderPhotoPreview();
+    $('memberOverlay').classList.add('open');
+    setTimeout(() => $('mName').focus(), 200);
+  }
+  function closeMemberModal() { $('memberOverlay').classList.remove('open'); stopCamera(); }
+  function renderPhotoPreview() {
+    $('mPreview').innerHTML = editPhoto ? `<img src="${editPhoto}">` : AVATAR;
+    $('btnClearPhoto').style.display = editPhoto ? '' : 'none';
+  }
+  $('btnAddMember').addEventListener('click', () => openMemberModal(-1));
+  $('mClose').addEventListener('click', closeMemberModal);
+  $('memberOverlay').addEventListener('click', e => { if (e.target === $('memberOverlay')) closeMemberModal(); });
+  $('btnClearPhoto').addEventListener('click', () => { editPhoto = null; renderPhotoPreview(); });
+  $('btnSaveMember').addEventListener('click', () => {
+    const name = $('mName').value.trim().slice(0, NAME_MAX);
+    if (!name) { msg('mMsg', 'Enter a name.', 'err'); return; }
+    if (editIdx >= 0) { group.members[editIdx].name = name; group.members[editIdx].photo = editPhoto; }
+    else group.members.push({ id: makeId(), name, photo: editPhoto });
+    closeMemberModal(); renderManage(); persist();
+  });
+
+  $('btnTakePhoto').addEventListener('click', async () => {
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      $('cameraVideo').srcObject = cameraStream;
+      $('cameraOverlay').style.display = 'flex';
+    } catch (err) { alert('Camera access denied or unavailable.'); }
+  });
+  $('btnSnap').addEventListener('click', () => {
+    const v = $('cameraVideo');
+    editPhoto = squareThumbnail(v, v.videoWidth, v.videoHeight);
+    stopCamera(); renderPhotoPreview();
+  });
+  $('btnCamCancel').addEventListener('click', stopCamera);
+  function stopCamera() {
+    if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+    $('cameraOverlay').style.display = 'none'; $('cameraVideo').srcObject = null;
+  }
+  $('fileInput').addEventListener('change', async e => {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const bmp = await createImageBitmap(file);
+      editPhoto = squareThumbnail(bmp, bmp.width, bmp.height);
+      renderPhotoPreview();
+    } catch (err) {
+      const reader = new FileReader();
+      reader.onload = ev => {
+        const img = new Image();
+        img.onload = () => { editPhoto = squareThumbnail(img, img.naturalWidth, img.naturalHeight); renderPhotoPreview(); };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+    e.target.value = '';
+  });
+
+  // ---------- change passphrase (moves the group to a new key) ----------
+  async function changePass() {
+    const p1 = $('cpNew').value, p2 = $('cpNew2').value;
+    if (normalizePassphrase(p1).length < MIN_PASS) { msg('cpMsg', `Use a passphrase of at least ${MIN_PASS} characters.`, 'err'); return; }
+    if (normalizePassphrase(p1) !== normalizePassphrase(p2)) { msg('cpMsg', 'The two passphrases don’t match.', 'err'); return; }
+    busy('btnChangePass', true, 'Changing…'); msg('cpMsg', '');
+    try {
+      while (saveInflight) await sleep(50);
+      const newKey = await deriveGroupKey(p1);
+      if (newKey === curKey) { msg('cpMsg', 'That is already the current passphrase.', 'err'); return; }
+      const newRef = doc(db, 'groups', newKey);
+      if ((await getDoc(newRef)).exists()) { msg('cpMsg', 'That passphrase is already in use — choose another.', 'err'); return; }
+      await setDoc(newRef, payload());
+      await deleteDoc(doc(db, 'groups', curKey));
+      curKey = newKey;
+      $('cpNew').value = $('cpNew2').value = '';
+      msg('cpMsg', 'Passphrase changed. Devices using the old one will need the new one.', 'ok');
+    } catch (err) {
+      console.warn(err); msg('cpMsg', 'Couldn’t change the passphrase. Nothing was changed — try again.', 'err');
+    } finally { busy('btnChangePass', false, 'Change passphrase'); }
+  }
+
+  // ---------- wiring ----------
+  $('btnUnlock').addEventListener('click', unlock);
+  $('passIn').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); unlock(); } });
+  $('btnShowCreate').addEventListener('click', () => { $('createBox').style.display = $('createBox').style.display === 'none' ? '' : 'none'; });
+  $('btnCreate').addEventListener('click', createGroup);
+  $('btnChangePass').addEventListener('click', changePass);
+  $('btnLock').addEventListener('click', lockAgain);
+  $('togglePass').addEventListener('click', () => {
+    const i = $('passIn'); i.type = i.type === 'password' ? 'text' : 'password';
+    $('togglePass').textContent = i.type === 'password' ? 'Show' : 'Hide';
+  });
+</script>
+<style>
+  :root {
+    --bg: #f0f4f8; --accent: #3dd6e0; --accent-dark: #1ab8c4; --green: #2ecc71; --red: #e74c3c;
+    --text: #1a2634; --text-muted: #7a8fa6; --shadow-lg: 0 8px 40px rgba(0,0,0,0.15);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body { font-family: 'Nunito', sans-serif; background: var(--bg); color: var(--text); min-height: 100dvh; }
+  .wrap { max-width: 420px; margin: 0 auto; padding: 24px 16px 48px; }
+  .title { font-family: 'Bebas Neue', sans-serif; font-size: 40px; letter-spacing: 2px; text-align: center; }
+  .subtitle { text-align: center; font-size: 12px; font-weight: 700; color: var(--text-muted); letter-spacing: 0.5px; text-transform: uppercase; margin-bottom: 18px; }
+  .card { background: #fff; border-radius: 18px; padding: 20px 18px; box-shadow: 0 2px 14px rgba(0,0,0,0.06); margin-bottom: 14px; }
+  .card h2 { font-size: 15px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px; }
+  .hint { font-size: 12px; font-weight: 600; color: var(--text-muted); line-height: 1.45; margin-bottom: 14px; }
+  .form-label { font-size: 12px; font-weight: 700; color: var(--text-muted); margin: 12px 0 5px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .form-input { width: 100%; padding: 11px 14px; border: 2px solid #dde6ef; border-radius: 10px; font-size: 16px; font-family: 'Nunito', sans-serif; font-weight: 600; outline: none; background: #fff; color: var(--text); transition: border-color 0.15s; }
+  .form-input:focus { border-color: var(--accent); }
+  .pass-row { position: relative; }
+  .pass-row .form-input { padding-right: 62px; }
+  .pass-row button { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); background: none; border: none; color: var(--accent-dark); font-weight: 800; font-size: 12px; cursor: pointer; font-family: inherit; padding: 6px; }
+  .btn-main { width: 100%; background: var(--accent); color: var(--text); border: none; border-radius: 14px; padding: 14px 20px; font-size: 16px; font-weight: 800; cursor: pointer; box-shadow: 0 4px 16px rgba(61,214,224,0.35); font-family: inherit; margin-top: 16px; transition: transform 0.12s; }
+  .btn-main:active { transform: scale(0.97); }
+  .btn-main:disabled { opacity: 0.5; cursor: default; box-shadow: none; }
+  .btn-soft { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; background: #eef4f8; color: var(--text); border: none; border-radius: 10px; padding: 11px 12px; font-size: 13px; font-weight: 800; cursor: pointer; font-family: inherit; }
+  .link { background: none; border: none; color: var(--accent-dark); font-weight: 800; font-size: 12.5px; text-decoration: underline; cursor: pointer; font-family: inherit; padding: 0; }
+  .center { text-align: center; margin-top: 14px; }
+  .msg { font-size: 12.5px; font-weight: 700; min-height: 18px; margin-top: 10px; text-align: center; }
+  .msg.err { color: var(--red); } .msg.ok { color: #1f9d55; }
+
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+  .topbar .link { flex-shrink: 0; }
+  .status { font-size: 12px; font-weight: 800; color: var(--text-muted); min-height: 16px; margin: 2px 0 10px; }
+  .status.ok { color: #1f9d55; } .status.err { color: var(--red); cursor: pointer; text-decoration: underline; }
+
+  .mrow { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid #eef3f8; }
+  .mrow:first-child { border-top: none; }
+  .mav { width: 46px; height: 46px; border-radius: 50%; overflow: hidden; background: #dde6ef; color: #9ab0c0; display: flex; align-items: center; justify-content: center; flex-shrink: 0; border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
+  .mav img { width: 100%; height: 100%; object-fit: cover; }
+  .mav svg { width: 26px; height: 26px; }
+  .mnm { flex: 1; min-width: 0; font-size: 15px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .macts { display: flex; gap: 2px; flex-shrink: 0; }
+  .macts button { width: 34px; height: 34px; border: none; background: none; border-radius: 8px; font-size: 14px; cursor: pointer; color: var(--text); }
+  .macts button:active:not(:disabled) { background: #e8f6f8; }
+  .macts button:disabled { opacity: 0.25; cursor: default; }
+  .empty { font-size: 13px; font-weight: 600; color: var(--text-muted); text-align: center; padding: 18px 0; }
+  .count-note { font-size: 11.5px; font-weight: 700; color: var(--text-muted); text-align: center; margin-top: 10px; }
+
+  details summary { font-size: 13px; font-weight: 800; cursor: pointer; color: var(--text); list-style: none; }
+  details summary::-webkit-details-marker { display: none; }
+  details summary::after { content: ' ▾'; color: var(--text-muted); }
+  details[open] summary::after { content: ' ▴'; }
+
+  .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(20,30,40,0.55); z-index: 100; align-items: center; justify-content: center; padding: 24px; backdrop-filter: blur(4px); }
+  .modal-overlay.open { display: flex; }
+  .modal { background: #fff; border-radius: 22px; width: 100%; max-width: 340px; padding: 26px 22px 22px; position: relative; box-shadow: var(--shadow-lg); }
+  .modal h3 { font-size: 15px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px; }
+  .modal-close { position: absolute; top: 12px; right: 14px; background: none; border: none; font-size: 22px; cursor: pointer; color: var(--text-muted); }
+  .photo-row { display: flex; gap: 12px; margin-top: 14px; align-items: flex-start; }
+  .photo-preview { width: 90px; height: 90px; border-radius: 12px; border: 2px dashed #ccd8e4; display: flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; background: #f5f8fb; color: #a0b4c4; }
+  .photo-preview img { width: 100%; height: 100%; object-fit: cover; }
+  .photo-preview svg { width: 42px; height: 42px; }
+  .photo-actions { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 0; }
+  .btn-cam { background: var(--accent); }
+  #cameraOverlay { display: none; position: fixed; inset: 0; background: #000; z-index: 200; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 16px; }
+  #cameraVideo { width: 100%; max-width: 420px; max-height: 70dvh; object-fit: cover; border-radius: 12px; }
+  .cam-btns { display: flex; gap: 14px; }
+  .cam-btns button { border: none; border-radius: 14px; padding: 14px 26px; font-size: 15px; font-weight: 800; cursor: pointer; font-family: inherit; }
+  #btnSnap { background: var(--accent); } #btnCamCancel { background: #fff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="title">Super 11 Groups</div>
+  <div class="subtitle">Your saved players</div>
+
+  <!-- LOCKED -->
+  <section id="viewLock">
+    <div class="card">
+      <h2>Open your group</h2>
+      <div class="hint">Enter the group's passphrase. Capital letters don't matter.</div>
+      <div class="form-label" style="margin-top:0">Passphrase</div>
+      <div class="pass-row">
+        <input type="password" class="form-input" id="passIn" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <button type="button" id="togglePass">Show</button>
+      </div>
+      <div class="msg" id="lockMsg"></div>
+      <button type="button" class="btn-main" id="btnUnlock" style="margin-top:6px">Unlock</button>
+      <div class="center"><button type="button" class="link" id="btnShowCreate">Create a new group</button></div>
+    </div>
+
+    <div class="card" id="createBox" style="display:none">
+      <h2>New group</h2>
+      <div class="hint">The passphrase is the only key to this group — there is no recovery if it's forgotten. Anyone who knows it can see and edit the group.</div>
+      <div class="form-label" style="margin-top:0">Group name</div>
+      <input type="text" class="form-input" id="newName" maxlength="40" autocomplete="off">
+      <div class="form-label">Passphrase (8+ characters)</div>
+      <input type="password" class="form-input" id="newPass" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="form-label">Repeat passphrase</div>
+      <input type="password" class="form-input" id="newPass2" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="msg" id="createMsg"></div>
+      <button type="button" class="btn-main" id="btnCreate" style="margin-top:6px">Create group</button>
+    </div>
+  </section>
+
+  <!-- MANAGE -->
+  <section id="viewManage" style="display:none">
+    <div class="card">
+      <div class="topbar">
+        <div style="flex:1;min-width:0">
+          <div class="form-label" style="margin:0 0 5px">Group name</div>
+          <input type="text" class="form-input" id="gName" maxlength="40" autocomplete="off">
+        </div>
+        <button type="button" class="link" id="btnLock" style="margin-top:18px">🔒 Lock</button>
+      </div>
+      <div class="status" id="saveStatus"></div>
+      <div id="memberList"></div>
+      <div class="count-note" id="countNote"></div>
+      <button type="button" class="btn-main" id="btnAddMember" style="margin-top:12px">＋ Add player</button>
+    </div>
+
+    <div class="card">
+      <details id="cpBox">
+        <summary>Change passphrase</summary>
+        <div class="hint" style="margin-top:8px">Devices that saved the old passphrase will need the new one.</div>
+        <div class="form-label" style="margin-top:0">New passphrase (8+ characters)</div>
+        <input type="password" class="form-input" id="cpNew" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <div class="form-label">Repeat new passphrase</div>
+        <input type="password" class="form-input" id="cpNew2" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <div class="msg" id="cpMsg"></div>
+        <button type="button" class="btn-main" id="btnChangePass" style="margin-top:6px">Change passphrase</button>
+      </details>
+    </div>
+  </section>
+</div>
+
+<!-- ADD / EDIT PLAYER -->
+<div class="modal-overlay" id="memberOverlay">
+  <div class="modal">
+    <button class="modal-close" id="mClose" aria-label="Close">✕</button>
+    <h3 id="mTitle">Add player</h3>
+    <div class="form-label">Name</div>
+    <input type="text" class="form-input" id="mName" maxlength="12" autocomplete="off">
+    <div class="photo-row">
+      <div class="photo-preview" id="mPreview"></div>
+      <div class="photo-actions">
+        <button type="button" class="btn-soft btn-cam" id="btnTakePhoto">📷 Take photo</button>
+        <input type="file" id="fileInput" accept="image/*" style="display:none">
+        <label for="fileInput" class="btn-soft">🖼️ From gallery</label>
+        <button type="button" class="link" id="btnClearPhoto" style="display:none">Remove photo</button>
+      </div>
+    </div>
+    <div class="msg" id="mMsg"></div>
+    <button type="button" class="btn-main" id="btnSaveMember" style="margin-top:6px">Save</button>
+  </div>
+</div>
+
+<div id="cameraOverlay">
+  <video id="cameraVideo" autoplay playsinline></video>
+  <div class="cam-btns"><button type="button" id="btnSnap">📸 Snap</button><button type="button" id="btnCamCancel">Cancel</button></div>
+</div>
+</body>
+</html>
